@@ -1,0 +1,76 @@
+// mayhem/kat_export.go.src — a known-answer round trip through CubeFS's extent-key
+// record codec, exported so the dynamically-linked KAT probe (mayhem/kat) can
+// assert exact field values. Staged by mayhem/build.sh into
+// _mayhem_harness/extentkey alongside the fuzz harness; it exercises the SAME
+// decode path (ExtentKey.MarshalBinaryWithCheckSum -> UnmarshalBinaryWithCheckSum,
+// plus the CRC32 corruption detector via InvalidKeyCheckSum).
+//
+// This is the BEHAVIORAL oracle's engine (netnew §4 / §6.3): when the program is
+// neutered (LD_PRELOAD _exit(0)) the probe prints nothing, every test.sh
+// assertion misses, and test.sh FAILS — which is the point.
+package extentkey
+
+import (
+	"bytes"
+	"errors"
+
+	"github.com/cubefs/cubefs/proto"
+)
+
+// KATResult holds the decoded fields of a fixed extent-key record round trip.
+type KATResult struct {
+	RecordSize    int    // length of the marshaled EKV2 record
+	CheckSum      uint32 // crc32 over the marshaled body (deterministic for fixed fields)
+	FileOffset    uint64
+	PartitionId   uint64
+	ExtentId      uint64
+	ExtentOffset  uint64
+	Size          uint32
+	CRC           uint32
+	CorruptCaught bool // true iff a 1-bit body mutation is rejected as InvalidKeyCheckSum
+}
+
+// KATRoundTrip encodes a fixed EKV2 extent key, decodes it back through the real
+// codec, and probes CRC-corruption detection.
+func KATRoundTrip() (KATResult, error) {
+	var r KATResult
+
+	src := &proto.ExtentKey{
+		FileOffset:   0x1122334455667788,
+		PartitionId:  0x0102030405060708,
+		ExtentId:     0x1111222233334444,
+		ExtentOffset: 0x00000000000000ff,
+		Size:         0x0000abcd,
+		CRC:          0xdeadbeef,
+	}
+
+	rec, err := src.MarshalBinaryWithCheckSum(false)
+	if err != nil {
+		return r, err
+	}
+	r.RecordSize = len(rec)
+	r.CheckSum = src.CheckSum(false)
+
+	var dec proto.ExtentKey
+	if err = dec.UnmarshalBinaryWithCheckSum(bytes.NewBuffer(rec)); err != nil {
+		return r, err
+	}
+	r.FileOffset = dec.FileOffset
+	r.PartitionId = dec.PartitionId
+	r.ExtentId = dec.ExtentId
+	r.ExtentOffset = dec.ExtentOffset
+	r.Size = dec.Size
+	r.CRC = dec.CRC
+
+	// Corruption probe: flip one bit in the body, confirm the CRC check rejects it
+	// with the codec's own InvalidKeyCheckSum error.
+	bad := make([]byte, len(rec))
+	copy(bad, rec)
+	bad[8] ^= 0x01 // a byte inside FileOffset (body), not the magic header
+	var reject proto.ExtentKey
+	if e := reject.UnmarshalBinaryWithCheckSum(bytes.NewBuffer(bad)); e != nil && errors.Is(e, proto.InvalidKeyCheckSum) {
+		r.CorruptCaught = true
+	}
+
+	return r, nil
+}

@@ -1,0 +1,65 @@
+// mayhem/harness_extentkey.go.src — native testing.F harness for CubeFS's extent
+// key on-disk record codec (the byte-eating surface: proto.ExtentKey's
+// UnmarshalBinaryWithCheckSum / UnmarshalBinary). Staged by mayhem/build.sh into a
+// fresh single-package dir (_mayhem_harness/extentkey) under a leading-underscore
+// path — skipped by `go build/test ./...` wildcards (so the upstream module never
+// tries to build it) yet still loadable by the explicit path go-118-fuzz-build is
+// given. This dodges the internal/external-test + benchmark package-loader traps
+// that break go-118-fuzz-build.
+//
+// All codec entry points used here are EXPORTED, so the harness lives in its own
+// package `extentkey` and imports the real proto package directly — no source copy
+// needed.
+//
+// Byte-in, NO file I/O (netnew §3): the fuzzer's bytes are treated as a raw
+// serialized extent-key record and parsed straight from the in-memory buffer.
+// UnmarshalBinaryWithCheckSum is the realistic recovery entry point (it reads the
+// EKV2/EKV3 magic header, the fixed fields, and validates the trailing CRC32 over
+// the marshaled body — mirroring how metanode/partition_delete_extents.go decodes
+// persisted extent keys). The raw UnmarshalBinary(ReadByteBuff) path is also
+// exercised for both v3 regimes. Starter seeds are Mayhem's job via the Mayhemfile
+// testsuite:.
+package extentkey
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/cubefs/cubefs/proto"
+	"github.com/cubefs/cubefs/util/buf"
+)
+
+// FuzzExtentKey drives the extent-key record decode path over arbitrary bytes:
+// the checksummed EKV2/EKV3 record parser (with CRC validation) and the raw
+// fixed-field parser for both version regimes.
+func FuzzExtentKey(f *testing.F) {
+	// A minimal valid EKV2 record: "EKV2" | FileOffset(8) | PartitionId(8) |
+	// ExtentId(8) | ExtentOffset(8) | Size(4) | CRC(4) | CheckSum(4) = 48 bytes.
+	// (all-zero fields; the trailing checksum is crc32(marshaled body) — see
+	// mayhem/kat KAT for the exact value used by test.sh.)
+	f.Add([]byte{
+		0x45, 0x4b, 0x56, 0x32, // "EKV2"
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // FileOffset
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PartitionId
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ExtentId
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ExtentOffset
+		0x00, 0x00, 0x00, 0x00, // Size
+		0x00, 0x00, 0x00, 0x00, // CRC
+		0xe9, 0xec, 0x3d, 0xb1, // CheckSum = crc32(40 zero body bytes) = 0xe9ec3db1
+	})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// Checksummed record parser (magic + CRC-validated).
+		var k proto.ExtentKey
+		_ = k.UnmarshalBinaryWithCheckSum(bytes.NewBuffer(data))
+
+		// Raw fixed-field parser, both version regimes, via the project's own
+		// ReadByteBuff (bounds-checked reader).
+		for _, v3 := range []bool{false, true} {
+			rb := buf.NewReadByteBuf()
+			rb.SetData(data)
+			var k2 proto.ExtentKey
+			_ = k2.UnmarshalBinary(rb, v3)
+		}
+	})
+}
